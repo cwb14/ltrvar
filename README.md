@@ -119,6 +119,9 @@ Indels do about as well, except `private` indels in old copies (.68 / .85).
   of T>C.
 - **Diverged LTR pairs** (below about 93% identity). Some SNPs are placed as indels instead, so SNP counts run low.
 
+## Next step
+Variation of internal regions - we wont have the power thats offered from the two repetitive LTRs, but we can still compare them to the family consensus to classify internal indels and SNPs.
+
 ## Tests
 
 ```bash
