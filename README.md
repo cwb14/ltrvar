@@ -128,6 +128,15 @@ Variation of internal regions - we wont have the power thats offered from the tw
 pytest tests
 ```
 
+## Citation
+
+`ltrvar` has no paper of its own yet, so please cite this repository. It runs on Kmer2LTR's output, so please also cite
+the paper Kmer2LTR was published in:
+
+> Benson CW, Chen TH, Thomson SJ, Deng CH, Ou S. PrinTE: a forward simulation framework for studying the role of
+> transposable elements in genome expansion and contraction. *Nature Communications* 17, 11126 (2026).
+> https://doi.org/10.1038/s41467-026-78884-0
+
 ## License
 
 GNU General Public License v3. See `LICENSE`.
