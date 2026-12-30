@@ -46,7 +46,7 @@ def main():
                         sites["cg" if s[i + 1] == "G" else "other"] += 1
             counts = collections.defaultdict(collections.Counter)
             for r in csv.DictReader(open(os.path.join(d, "out", "variants.tsv")), delimiter="\t"):
-                if r["type"] != "snp" or r["timing"] not in ("private", "post") or r["note"] not in (".", "recurrent"):
+                if r["type"] != "snp" or r["timing"] not in ("private", "post") or r["note"] not in (".", "recurrent", "maybe_backward"):
                     continue
                 ctx, old, new = r["context"], r["old"], r["new"]
                 if old in "AG":
@@ -55,8 +55,8 @@ def main():
                     where = "cg" if ctx[3] == "G" else "other"
                     counts[r["timing"] + " all"][where] += 1
                     if r["note"] == ".":
-                        counts[r["timing"] + " not recurrent"][where] += 1
-            for cls in ("post all", "post not recurrent", "private all", "private not recurrent"):
+                        counts[r["timing"] + " without a note"][where] += 1
+            for cls in ("post all", "post without a note", "private all", "private without a note"):
                 c = counts[cls]
                 print(f"{tag}\t{seed}\t{cls}\t{c['cg'] + c['other']}\t{ratio(c, sites):.2f}")
 

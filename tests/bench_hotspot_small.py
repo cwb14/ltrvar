@@ -39,7 +39,7 @@ def main():
                     if s[i] == "C":
                         sites["cg" if s[i + 1] == "G" else "other"] += 1
             for r in csv.DictReader(open(os.path.join(d, "out", "variants.tsv")), delimiter="\t"):
-                if r["type"] != "snp" or r["note"] not in (".", "recurrent"):
+                if r["type"] != "snp" or r["note"] not in (".", "recurrent", "maybe_backward"):
                     continue
                 total[r["timing"]] += 1
                 ctx, old, new = r["context"], r["old"], r["new"]

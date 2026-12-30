@@ -14,15 +14,24 @@ closest relatives (a comparison group):
   ambiguous   cannot be timed
 
 `note` qualifies a call:
-  recurrent    (private, post) another copy shows the same change, in a way
-               that does not look like descent: a repeated mutation, or more
-               rarely a change passed between copies. Common at mutation
-               hotspots and in large groups; drop only for the strictest set
+  recurrent    (private, post) the change is in one LTR of more copies than
+               chance predicts from the group's own rate for that kind of
+               change: a site that mutates often (a hotspot), or more rarely a
+               change passed between copies. Only very hot sites can be
+               recognized in groups of fewer than about 200 copies
+  maybe_backward (post) the new state is in both LTRs of at least 5% of the
+               relatives, so the copy may have inserted with it and changed
+               back in the other LTR: the true change is then new>old, in the
+               other LTR
   nested       (post) the change sits on top of an inherited variant; old and
                new are the copy's own states, not the consensus
   overwritten  (inherited) now in one LTR only, because the other changed again
   tied         (inherited) at least half of the copies have the change, so which
                state is the old one is not known
+  distant      (inherited) in a group of more than 20 copies, none of the copy's
+               19 nearest relatives has the change in both LTRs: a repeated
+               mutation (as at a hotspot), or descent through a rare or
+               recombinant lineage
   unpolarized  (post) the LTRs differ and both differ from the consensus, with
                no relative to say which is old; `old` is the 5' LTR's state
   outside      (post) in an end of the LTR that reaches beyond the consensus,
@@ -35,8 +44,9 @@ differs between them is fixed before any relative is consulted. The longer LTR
 is then aligned to the consensus of its group. Each LTR-to-LTR difference is
 compared with the consensus inside a window bounded by bases on which both LTRs
 and the consensus agree, wide enough to hold every placement of an indel in a
-repeat. Indels are reported at their leftmost placement. The old state is the
-one most copies of the group have.
+repeat. An indel is named at its leftmost placement on the consensus, and
+located in the record where that LTR has it. The old state is the one most
+copies of the group have.
 
 Inputs are what Kmer2LTR writes: the element FASTA, its table of LTR
 coordinates, and one or more of its family tables (tightest first). A copy is
@@ -46,9 +56,15 @@ Known limits: two identical mutations, one in each LTR, read as `private`
 (expected to grow with the square of a copy's age); a `private` change lost
 again from one LTR reads as `post` in the other; in a large group a `private`
 change at a mutation hotspot is usually seen in another copy too and so reads
-as `inherited`, which strips hotspots from `private` (marked above 10 copies).
+as `inherited`, which strips hotspots from `private`. A planted excess read
+true in groups of 3, 7 and 20 copies and was halved at 60, so `spectrum.tsv`
+and `summary.tsv` keep groups of up to 20 copies apart from larger ones, and
+in the larger ones the note `distant` marks the `inherited` calls that may be
+such changes. In a small group the majority state can be the new one: the
+copy that kept the old state then shows a `private` change read backward.
 
-Coordinates in every output are 1-based.
+Coordinates in every table are 1-based; `variants.bed` is BED (0-based start,
+end not included), sorted by chromosome (in the order of the genome) and start.
 """
 from __future__ import annotations
 
@@ -56,9 +72,11 @@ import argparse
 import bisect
 import collections
 import gzip
+import math
 import os
 import re
 import sys
+import tempfile
 import time
 import multiprocessing
 
@@ -73,6 +91,15 @@ CONS_SAMPLE = 100     # copies whose LTRs vote on a group's consensus; a majorit
 CONS_ROUNDS = 4       # realign-and-revote rounds; the consensus normally stops changing after two
 MATCH, MISMATCH = 2, -4      # log-odds in bits for sequences a few percent apart
 GAP_OPEN, GAP_EXTEND = 10, 1  # bits; opening an indel is rare, extending one is cheap (Kmer2LTR's static scheme)
+BACKWARD_SHARE = 0.05  # relatives with the new state in both LTRs. With equal rates both ways this share is the chance
+#                        that the copy inserted with that state, and 5% is the usual level of doubt
+SMALL_GROUP = 20      # largest group in which a planted hotspot excess still read true (3, 7, 20 copies; halved at 60)
+RECURRENT_LEVEL = 0.05  # chance, over all changes possible in a group's consensus, of calling a site recurrent that is not
+NEAR = SMALL_GROUP - 1  # nearest relatives asked whether a change is shared by descent: with the copy, a group of that size
+SIZE_CLASSES = (f"{MIN_UNIT}-{SMALL_GROUP}", f"{SMALL_GROUP + 1}+")
+CHANGES = [(f"C>{b}", site) for b in "TAG" for site in ("CG", "CHG", "CHH")] + [(f"T>{b}", ".") for b in "CAG"]
+BED_HEADER = 'track name=ltrvar description="LTR changes by timing" itemRgb=On\n'
+BED_COLOR = {"inherited": "156,203,232", "private": "0,114,178", "post": "213,94,0", "ambiguous": "150,150,150"}
 
 _BASES = "ACGT"
 _IDX = {b: i for i, b in enumerate(_BASES)}
@@ -219,27 +246,50 @@ def raw_events(aln: Aln, query: str, ref: str):
     return out, masked
 
 
-def normalize(ref: str, p: int, rseq: str, aseq: str, q: int = 0):
+def normalize(ref: str, p: int, rseq: str, aseq: str, q: int = 0, query: str | None = None):
     """Slide an indel as far left as the reference allows, so that the same
-    indel has one name however it was aligned. Returns (pos, ref_seq, alt_seq, qpos)."""
+    indel has one name however it was aligned. Returns (pos, ref_seq, alt_seq, qpos).
+
+    qpos moves as far as pos does. Where the query has another difference in
+    the stretch slid over, it does not have the indel at that place: given
+    `query`, qpos is the leftmost place where the query does have it (for an
+    insertion, one that holds the bases as named if there is one)."""
+    p0, q0 = p, q
     if rseq and not aseq:
         n = len(rseq)
         while p > 0 and ref[p - 1] == ref[p + n - 1]:
             p -= 1
-            q -= 1
         rseq = ref[p:p + n]
     elif aseq and not rseq:
+        n = len(aseq)
         while p > 0 and ref[p - 1] == aseq[-1]:
             aseq = aseq[-1] + aseq[:-1]
             p -= 1
-            q -= 1
+    else:
+        return p, rseq, aseq, q
+    steps = p0 - p
+    if query is None or not steps:
+        return p, rseq, aseq, q0 - steps
+    left = 0                                           # how far the query itself lets the indel slide
+    if rseq:                                           # a gap keeps a base of the query below it
+        while left < steps and q0 - left > 1 and query[q0 - left - 1] == ref[p0 + n - left - 1]:
+            left += 1
+        return p, rseq, aseq, q0 - left
+    while left < steps and q0 - left > 0 and query[q0 - left - 1] == query[q0 + n - left - 1]:
+        left += 1
+    right = 0
+    if left < steps:                                   # the named bases may then lie to the right of where it was aligned
+        room = homology(ref, p, rseq, aseq) - steps
+        while right < room and q0 + n + right < len(query) and query[q0 + right] == query[q0 + n + right]:
+            right += 1
+    q = next((q0 + k for k in range(-left, right + 1) if query[q0 + k:q0 + k + n] == aseq), q0 - left)
     return p, rseq, aseq, q
 
 
 def events(aln: Aln, query: str, ref: str):
     """`raw_events` with every indel slid to its leftmost place."""
     var, masked = raw_events(aln, query, ref)
-    return [normalize(ref, *v) for v in var], masked
+    return [normalize(ref, *v, query) for v in var], masked
 
 
 def homology(ref: str, pos: int, ref_seq: str, alt_seq: str) -> int:
@@ -261,6 +311,46 @@ def homology(ref: str, pos: int, ref_seq: str, alt_seq: str) -> int:
             p += 1
             shift += 1
     return shift
+
+
+def snp_class(context: str, old: str, new: str) -> tuple[str, str]:
+    """A SNP named on the pyrimidine strand (C>T also stands for G>A), and for a
+    C its plant methylation context: CG, CHG or CHH, NA where a neighbour is
+    unknown. `context` is the five bases around the SNP, old state in the middle."""
+    if old in "AG":
+        context, old, new = revcomp(context), old.translate(_RC), new.translate(_RC)
+    if old != "C":
+        return f"{old}>{new}", "."
+    a, b = context[3], context[4]
+    return f"C>{new}", "CG" if a == "G" else "NA" if "N" in (a, b) else "CHG" if b == "G" else "CHH"
+
+
+def site_counts(seq: str) -> collections.Counter:
+    """Positions of each kind on the two strands of a sequence: C by methylation
+    context (CG, CHG, CHH) and T ('.'). A C whose context is not known is left out."""
+    out = collections.Counter()
+    for s in (seq, revcomp(seq)):
+        padded = s + "NN"
+        for i, base in enumerate(s):
+            if base == "T":
+                out["."] += 1
+            elif base == "C":
+                a, b = padded[i + 1], padded[i + 2]
+                if a == "G":
+                    out["CG"] += 1
+                elif "N" not in (a, b):
+                    out["CHG" if b == "G" else "CHH"] += 1
+    return out
+
+
+def double_hits(counts: dict, sites: dict) -> dict:
+    """SNPs expected in both LTRs because the same change hit each LTR on its own.
+
+    counts: {(change, site): one-LTR changes of a copy}; sites: {site: such
+    positions per LTR}. n changes at S sites per LTR are n/2S per LTR site, so
+    S * (n/2S)^2 = n^2/4S sites are hit in both. Sites of a kind are taken to
+    mutate at one rate, so with hotspots the true number is higher."""
+    return {k: n * n / (4 * sites[k[1]]) for k, n in counts.items() if sites.get(k[1], 0) > 0}
 
 
 def runs(aln: Aln, exact: bool):
@@ -441,16 +531,19 @@ class Copy:
         self.aln = ca = align_local(main, cons)
         # the main LTR against the consensus: (key, index in the main LTR, first index involved, end)
         named = []
+        moved = {}                                     # indels the main LTR does not have at their leftmost place
         if ca is not None:
             self.identity = f"{sum(n for n, op in ca.ops if op == '=') / sum(n for n, _ in ca.ops):.4f}"
             for v in raw_events(ca, main, cons)[0]:
                 p, rseq, aseq, q = normalize(cons, *v)
                 key = (p, rseq, aseq)
                 named.append((q, q + len(aseq) + (1 if rseq and aseq else homology(cons, p, rseq, aseq)), key))
+                if p != v[0] and normalize(cons, *v, main)[3] != q:
+                    moved[key] = normalize(cons, *v, main)[3]
         if pair is None:
-            self.unpaired = [(key, q) for q, _, key in named]
+            self.unpaired = [(key, moved.get(key, q)) for q, _, key in named]
             return
-        differences = [normalize(main, *v) for v in raw_events(pair, other, main)[0]]
+        differences = [normalize(main, *v, other) for v in raw_events(pair, other, main)[0]]
         pair_any = runs(pair, False)
         both = intersect(pair_any, sorted((q, r, n) for r, q, n in runs(ca, False))) if ca is not None else []
         self.paired_sites = sum(n for *_, n in both)
@@ -529,9 +622,9 @@ class Copy:
             if "N" in seq_main or "N" in seq_other:
                 continue
             # the main LTR keeps the names its full alignment gave; the other LTR is named within the stretch
-            keys_main = {key: q for q, _, key in inside}
+            keys_main = {key: moved.get(key, q) for q, _, key in inside}
             var = raw_events(align_global(seq_other, piece), seq_other, piece)[0] if seq_other != piece else []
-            keys_other = {k[:3]: k[3] for k in (normalize(cons, p + a[2], r, t, q + a[1]) for p, r, t, q in var)}
+            keys_other = {k[:3]: k[3] for k in (normalize(cons, p + a[2], r, t, q + a[1], other) for p, r, t, q in var)}
             keys5, keys3 = (keys_main, keys_other) if first else (keys_other, keys_main)
             w = Window()
             w.u, w.d = (a[0], a[1]) if first else (a[1], a[0])
@@ -547,9 +640,11 @@ class Copy:
         for q, end, key in named:
             if key in taken or any(q < b and a < max(end, q + 1) for a, b in apart):
                 continue
-            if not (pair.rs <= q and q + len(key[2]) <= pair.re):
-                self.unpaired.append((key, q))
+            gap = bool(key[1]) and not key[2]          # a deletion: the other LTR must reach a base on each side of it
+            if not (pair.rs + gap <= q and q + len(key[2]) <= pair.re - gap):
+                self.unpaired.append((key, moved.get(key, q)))
                 continue
+            q = moved.get(key, q)
             j = bisect.bisect_right(mate_starts, q) - 1
             mate = pair_any[j][1] + q - pair_any[j][0] if j >= 0 and q < pair_any[j][0] + pair_any[j][2] else None
             self.shared.append((key, q, mate) if first else (key, mate, q))
@@ -559,6 +654,132 @@ class Copy:
         if self.primary == "5p":
             return var
         return [(q, aseq, rseq, p) for p, rseq, aseq, q in var]
+
+
+def poisson_tail(k: int, mean: float) -> float:
+    """Chance of k or more events where `mean` are expected."""
+    if k <= 0:
+        return 1.0
+    if mean <= 0:
+        return 0.0
+
+    def term(i):
+        return math.exp(i * math.log(mean) - mean - math.lgamma(i + 1))
+
+    if k > mean:                                       # the terms fall from k upward: add them
+        total = t = term(k)
+        i = k
+        while t > total * 1e-16:
+            i += 1
+            t *= mean / i
+            total += t
+        return min(total, 1.0)
+    total = t = term(k - 1)                            # they fall from k - 1 downward: one minus the chance of fewer
+    i = k - 1
+    while i > 0 and t > total * 1e-16:
+        t *= i / mean
+        i -= 1
+        total += t
+    return max(1.0 - total, 0.0)
+
+
+def recurrent_changes(cons: str, single_count, cover) -> set:
+    """The changes seen in one LTR of more copies than chance predicts.
+
+    A change in one LTR arose in that copy, so each copy that has it is a
+    mutation of its own. Chance is the group's own rate for that kind of change
+    (each base change in each methylation context; insertions; deletions) times
+    the copies that reach the site. A change is recurrent when as many copies or
+    more would be seen with a chance below RECURRENT_LEVEL divided by the changes
+    possible in the consensus (five kinds at each position)."""
+    L = len(cons)
+    reach = collections.Counter()                      # (pyrimidine-strand base, site) -> copies at such positions
+    for p in range(L):
+        if cons[p] != "N":
+            change, site = snp_class(_around(cons, p, cons[p]), cons[p], "ACGT"[cons[p] == "A"])
+            reach[(change[0], site)] += int(cover[p])
+    reach["ins"] = reach["del"] = int(cover.sum())
+
+    def kind(key):
+        p, rseq, aseq = key
+        if not (rseq and aseq):
+            return _kind(rseq, aseq), None
+        change, site = snp_class(_around(cons, p, rseq), rseq, aseq)
+        return (change, site), (change[0], site)
+
+    hits = collections.Counter()
+    for key, k in single_count.items():
+        hits[kind(key)[0]] += k
+    level, out = RECURRENT_LEVEL / (5 * L), set()
+    for key, k in single_count.items():
+        name, base = kind(key)
+        copies = reach[name if base is None else base]
+        if k >= 2 and copies and (base is None or name[1] != "NA"):
+            if poisson_tail(k, hits[name] / copies * int(cover[min(key[0], L - 1)])) < level:
+                out.add(key)
+    return out
+
+
+def distant_changes(members, copies, targets, length) -> dict[int, set]:
+    """For each target copy (by its index), the both-LTR changes that none of its
+    NEAR nearest relatives has in both LTRs: NEAR or more relatives without the
+    change come before the nearest relative with it.
+
+    In a large group some other copy nearly always has a hotspot change too, so
+    "another copy has it" no longer means descent. Two copies are near when
+    their both-LTR changes differ little; the change in question is left out of
+    that count, so that sharing it does not by itself make a relative. A
+    relative lacks the change only if its LTR reaches the site. Relatives
+    exactly as near as the nearest one with the change count half (ties share
+    their ranks), so the answer does not depend on the order of the copies."""
+    own = [{key for key, *_ in c.shared + c.unpaired} | {key for w in c.windows for key, *_ in w.common} for c in copies]
+    carriers = collections.defaultdict(list)
+    for i, keys in enumerate(own):
+        for key in keys:
+            carriers[key].append(i)
+    carriers = {key: np.array(v, dtype=np.int64) for key, v in carriers.items()}
+    sizes = np.array([len(keys) for keys in own], dtype=np.int64)
+    first = np.array([c.aln.rs if c.aln is not None else 0 for c in copies], dtype=np.int64)   # reach on the consensus
+    last = np.array([c.aln.re if c.aln is not None else 0 for c in copies], dtype=np.int64)
+    n, far = len(members), {}
+    has = np.zeros(n, dtype=bool)
+    for t, m in enumerate(members):
+        asked = [key for key in own[t] if len(carriers[key]) > 1] if m in targets else []
+        if not asked:
+            continue
+        shared = np.bincount(np.concatenate([carriers[key] for key in own[t]]), minlength=n)
+        d = len(own[t]) + sizes - 2 * shared           # changes that one of the two copies has and the other lacks
+        d[t] = np.iinfo(np.int64).max
+        by_distance = np.argsort(d, kind="stable")
+        order = d[by_distance]
+        out = set()
+        for key in asked:
+            with_it = carriers[key]
+            nearest = d[with_it].min()                 # the carrier most like this copy
+            # the change left out, a copy without it is one difference nearer: nearer than that carrier up to
+            # `nearest`, exactly as near at `nearest` + 1
+            k1, k2 = (int(x) for x in np.searchsorted(order, (nearest, nearest + 1), side="right"))
+            of_carriers = d[with_it]
+            ahead = (k1 - np.count_nonzero(of_carriers <= nearest)
+                     + (k2 - k1 - np.count_nonzero(of_carriers == nearest + 1)) / 2)
+            if ahead < NEAR:                           # too few even if all of them reach the site
+                continue
+            p = min(key[0], length - 1)
+            has[with_it] = True
+            ahead, lo, step = 0.0, 0, 4 * NEAR
+            while ahead < NEAR and lo < k2:            # nearest first, until enough of them reach the site
+                hi = min(k2, lo + step)
+                part = by_distance[lo:hi]
+                lacks = ~has[part] & (first[part] <= p) & (p < last[part])
+                nearer = max(0, min(hi, k1) - lo)      # of this stretch; the rest are exactly as near
+                ahead += np.count_nonzero(lacks[:nearer]) + np.count_nonzero(lacks[nearer:]) / 2
+                lo, step = hi, step * 2
+            has[with_it] = False
+            if ahead >= NEAR:
+                out.add(key)
+        if out:
+            far[t] = out
+    return far
 
 
 def _record_pos(kind, q, n_alt, start, length, flipped):
@@ -582,23 +803,62 @@ def _around(seq: str, q: int, old: str) -> str:
     return f"{padded[-2:]}{old}{after}"
 
 
-def call_copy(m, uid, copy: Copy, flip, cons, pair_count, single_count, cover):
-    """Variant rows of one copy, and its tally by timing."""
-    _, _, s5, s3 = LTRS[m]
+def _genome_span(at, record, place):
+    """Genome interval (1-based, inclusive) of a variant in one LTR of a placed record.
+
+    at: (kind, 1-based record position, bases) as `_record_pos` gives it. A SNP
+    is its base, an insertion its bases, a deletion the two bases beside the gap.
+    Each LTR is counted from its own end of the genome interval, so sequence
+    that the record lacks between the LTRs (a nested insertion cut out) does
+    not move it."""
+    kind, pos, n = at
+    _, _, _, second, length = record
+    _, start, end, reverse = place
+    last = pos if kind == "snp" else pos + 1 if kind == "del" else pos + n - 1
+    if pos < second:                                   # in the LTR at the start of the record
+        a, b = (end - pos + 1, end - last + 1) if reverse else (start + pos - 1, start + last - 1)
+    else:
+        a, b = (start + length - pos, start + length - last) if reverse else (end - length + pos, end - length + last)
+    return min(a, b), max(a, b)
+
+
+def call_copy(m, uid, size, copy: Copy, flip, cons, pair_count, single_count, cover, far=(), hot=()):
+    """Variant rows of one copy, its BED lines, and its tallies: by timing, by
+    (timing, note, type), and of SNPs of known direction by (column, change, site)."""
+    record = LTRS[m]
+    s5, s3 = record[2], record[3]
     start = {"5p": s3 if flip else s5, "3p": s5 if flip else s3}     # 1-based start of each LTR in the record
     L = len(cons)
-    rows, tally = [], collections.Counter()
+    place = PLACED.get(m)
+    strand = "+" if place is None or flip == place[3] else "-"       # strand of the genome the bases are written on
+    rows, bed, tally, notes, classes = [], [], collections.Counter(), collections.Counter(), collections.Counter()
 
     def where(name, kind, q, n_alt):
+        """(kind, 1-based record position, bases) of a variant in one LTR, or None."""
         if q is None:
-            return "."
-        return str(_record_pos(kind, q, n_alt, start[name], len(copy.seq[name]), flip))
+            return None
+        return kind, _record_pos(kind, q, n_alt, start[name], len(copy.seq[name]), flip), n_alt
 
-    def emit(ltr, cons_pos, kind, old, new, timing, note, n_pair, n_single, covering, context, pos5, pos3):
-        rows.append((m, uid, ltr, cons_pos, kind, old or "-", new or "-", max(len(old), len(new)), timing, note,
-                     n_pair, n_single, covering, context, pos5, pos3))
+    def emit(ltr, cons_pos, kind, old, new, timing, note, n_pair, n_single, covering, context, slide, at5, at3):
+        change = site = "."
+        if kind == "snp" and note not in ("tied", "unpolarized", "outside"):      # the direction is known
+            change, site = snp_class(context, old, new)
+            if timing in ("private", "post") and site != "NA":
+                classes[("post_maybe_backward" if note == "maybe_backward" else timing, change, site)] += 1
+            elif note == "distant" and site != "NA":
+                classes[("inherited_distant", change, site)] += 1
+        n = max(len(old), len(new))
+        rows.append((m, uid, size, ltr, cons_pos, kind, old or "-", new or "-", n, change, site, timing, note,
+                     n_pair, n_single, covering, context, slide, at5[1] if at5 else ".", at3[1] if at3 else "."))
         tally[(timing, "snp" if kind == "snp" else "indel",
                {"5p": "5p", "3p": "3p"}.get(ltr, "unpolarized") if timing == "post" else "")] += 1
+        notes[(timing, note, kind)] += 1
+        if place is not None:
+            name = f"{timing}:{f'{old}>{new}' if kind == 'snp' else f'{kind}{n}'}{'' if note == '.' else ':' + note}"
+            for at in (at5, at3):
+                if at is not None:
+                    a, b = _genome_span(at, record, place)
+                    bed.append((place[0], a - 1, b, name, 0, strand, a - 1, b, BED_COLOR[timing]))
 
     def emit_key(key, ltr, timing, note, n_pair, n_single, q5, q3):
         """A variant named against the consensus; q5/q3: where it is in each LTR."""
@@ -607,14 +867,18 @@ def call_copy(m, uid, copy: Copy, flip, cons, pair_count, single_count, cover):
         covering = int(cover[min(p, L - 1)]) - 1
         if timing in ("private", "post") and covering < MIN_UNIT - 1:
             timing, note = "ambiguous", "few_relatives"
-        elif timing == "post" and n_pair + n_single or timing == "private" and n_single:
-            note = "recurrent"                     # the same change is seen in another copy
+        elif timing == "post" and n_pair and n_pair >= BACKWARD_SHARE * covering:
+            note = "maybe_backward"                # common in both LTRs of relatives: the copy may have inserted with it
+        elif timing in ("post", "private") and key in hot:
+            note = "recurrent"                     # in one LTR of more copies than chance predicts
         elif timing == "inherited" and note == "." and 2 * (n_pair + 1) >= covering + 1:
             note = "tied"                          # as many copies with the change as without
+        elif timing == "inherited" and note == "." and key in far:
+            note = "distant"                       # no near relative has it: not clearly by descent
         name, q = ("5p", q5) if q5 is not None else ("3p", q3)
-        context = _around(copy.seq[name], q, rseq) if kind == "snp" else str(homology(cons, p, rseq, aseq))
+        context, slide = (_around(copy.seq[name], q, rseq), ".") if kind == "snp" else (".", homology(cons, p, rseq, aseq))
         emit(ltr, p + 1 if kind != "ins" else p, kind, rseq, aseq, timing, note, n_pair, n_single, covering,
-             context, where("5p", kind, q5, len(aseq)), where("3p", kind, q3, len(aseq)))
+             context, slide, where("5p", kind, q5, len(aseq)), where("3p", kind, q3, len(aseq)))
 
     def emit_direct(var, old, new, changed, note, cons_pos, covering):
         """Differences found by aligning the two LTRs to each other. `old` and
@@ -622,14 +886,14 @@ def call_copy(m, uid, copy: Copy, flip, cons, pair_count, single_count, cover):
         for p, rseq, aseq, q in var:
             kind = _kind(rseq, aseq)
             i_old, i_new = old[1] + p, new[1] + q
-            context = (_around(copy.seq[new[0]], i_new, rseq) if kind == "snp"
-                       else str(homology(copy.seq[old[0]], i_old, rseq, aseq)))
-            pos = {new[0]: where(new[0], kind, i_new, len(aseq))}
+            context, slide = ((_around(copy.seq[new[0]], i_new, rseq), ".") if kind == "snp"
+                              else (".", homology(copy.seq[old[0]], i_old, rseq, aseq)))
+            at = {new[0]: where(new[0], kind, i_new, len(aseq))}
             if changed == ".":                     # no telling which is old: give the place in both LTRs
                 mirror = {"snp": "snp", "ins": "del", "del": "ins"}[kind]
-                pos[old[0]] = where(old[0], mirror, i_old, len(rseq))
-            emit(changed, cons_pos, kind, rseq, aseq, "post", note, "NA", "NA", covering, context,
-                 pos.get("5p", "."), pos.get("3p", "."))
+                at[old[0]] = where(old[0], mirror, i_old, len(rseq))
+            emit(changed, cons_pos, kind, rseq, aseq, "post", note, "NA", "NA", covering, context, slide,
+                 at.get("5p"), at.get("3p"))
 
     def both(key, q5, q3, note="."):
         n_pair = pair_count[key] - 1
@@ -666,12 +930,14 @@ def call_copy(m, uid, copy: Copy, flip, cons, pair_count, single_count, cover):
         emit_direct(var, old, new, changed, note, w.c + 2, int(cover[min(w.c + 1, L - 1)]) - 1)
     # where the LTRs reach beyond the consensus (or do not resemble it) they are compared with each other only
     emit_direct(copy.outside, ("5p", 0), ("3p", 0), ".", "outside", ".", 0)
-    return rows, tally
+    # along the consensus; the ends beyond it last, in the order of the record
+    rows.sort(key=lambda r: (1, r[-2] if r[-2] != "." else r[-1]) if r[4] == "." else (0, r[4]))
+    return rows, bed, tally, notes, classes
 
 
 def process_unit(task):
     """Align one group, call and time the variants of its target copies."""
-    uid, level, members, targets, strands = task
+    uid, level, members, targets, strands, representative = task
     pairs = [LTRS[m][:2] for m in members]
     step = max(1, len(members) // CONS_SAMPLE)
     cons = build_consensus([pairs[i] for i in range(0, len(members), step)][:CONS_SAMPLE])
@@ -708,36 +974,67 @@ def process_unit(task):
             cover[copy.aln.re] -= 1
     cover = np.cumsum(cover)[:L]
 
-    vrows, erows, timings = [], [], collections.Counter()
-    for m, copy, flip in zip(members, copies, flips):
+    per_ltr = site_counts(cons)                         # positions of each kind in one LTR
+    far = distant_changes(members, copies, targets, L) if len(members) > SMALL_GROUP else {}
+    hot = recurrent_changes(cons, single_count, cover)
+    stats = {k: collections.Counter() for k in ("notes", "classes", "sites", "double")}
+    vrows, erows, brows = [], [], []
+    for i, (m, copy, flip) in enumerate(zip(members, copies, flips)):
         if m not in targets:
             continue
-        rows, tally = call_copy(m, uid, copy, flip, cons, pair_count, single_count, cover)
+        rows, bed, tally, notes, classes = call_copy(m, uid, len(members), copy, flip, cons, pair_count,
+                                                     single_count, cover, far.get(i, ()), hot)
         vrows.extend(rows)
-        for (timing, _, _), n in tally.items():
-            timings[timing] += n
+        brows.extend(bed)
+        sites = {k: v * copy.paired_sites / L for k, v in per_ltr.items()}       # of them, those this copy compares
+        after = collections.Counter()                   # one-LTR SNPs by (change, site)
+        for (column, change, site), n in classes.items():
+            if column.startswith("post"):
+                after[(change, site)] += n
+        twice = double_hits(after, sites)
+        stats["notes"].update(notes)
+        stats["classes"].update(classes)
+        stats["sites"].update(sites)
+        stats["double"].update(twice)
+        snps = {t: sum(n for (timing, kind, _), n in tally.items() if timing == t and kind == "snp")
+                for t in ("post", "private", "inherited")}
+        compared = {"post": copy.paired_sites + copy.outside_sites, "private": copy.paired_sites,
+                    "inherited": copy.paired_sites}
         erows.append((m, uid, level, len(members), "-" if flip else "+", copy.paired_sites, copy.outside_sites,
-                      copy.identity, *(tally[k] for k in _TALLY)))
-    urow = (uid, level, len(members), sum(m in targets for m in members), L, sense)
-    text = ["".join("\t".join(map(str, row)) + "\n" for row in rows) for rows in ([urow], erows, vrows)]
-    return uid, len(members), text, cons, timings
+                      copy.identity, *(tally[k] for k in _TALLY),
+                      *(f"{snps[t] / compared[t]:.5f}" if compared[t] else "NA" for t in snps),
+                      f"{sum(twice.values()):.3f}", "." if m not in PLACED else "+" if flip == PLACED[m][3] else "-"))
+    labels = collections.Counter(m.split("#", 1)[1] for m in members if "#" in m)
+    label, votes = labels.most_common(1)[0] if labels else (".", 0)
+    urow = (uid, level, representative, label, f"{votes}/{sum(labels.values())}" if labels else ".", len(members),
+            sum(m in targets for m in members), L, sense)
+    text = ["".join("\t".join(map(str, row)) + "\n" for row in rows) for rows in ([urow], erows, vrows, brows)]
+    return uid, len(members), text, cons, stats
 
 
 _TALLY = [(t, k, l) for t, ls in (("inherited", ("",)), ("private", ("",)), ("post", ("5p", "3p", "unpolarized")),
                                   ("ambiguous", ("",))) for l in ls for k in ("snp", "indel")]
 _TALLY_NAMES = [f"{t}{'_' + l if l else ''}_{k}" for t, k, l in _TALLY]
 
-VARIANT_COLUMNS = ["element", "group", "ltr", "cons_pos", "type", "old", "new", "length", "timing", "note",
-                   "pair_carriers", "single_carriers", "other_copies", "context", "pos_5p", "pos_3p"]
+VARIANT_COLUMNS = ["element", "group", "group_size", "ltr", "cons_pos", "type", "old", "new", "length", "change", "site",
+                   "timing", "note", "pair_carriers", "single_carriers", "other_copies", "context", "slide",
+                   "pos_5p", "pos_3p"]
 ELEMENT_COLUMNS = ["element", "group", "level", "group_size", "orientation", "paired_sites", "outside_sites",
-                   "identity"] + _TALLY_NAMES
-GROUP_COLUMNS = ["group", "level", "copies", "copies_reported", "consensus_length", "strand_votes"]
+                   "identity"] + _TALLY_NAMES + ["post_snp_per_site", "private_snp_per_site", "inherited_snp_per_site",
+                                                 "double_hits_expected", "genome_strand"]
+GROUP_COLUMNS = ["group", "level", "representative", "classification", "classification_votes", "copies",
+                 "copies_reported", "consensus_length", "strand_votes"]
+SUMMARY_COLUMNS = ["group_size", "timing", "note", "type", "n"]
+SPECTRUM_COLUMNS = ["group_size", "change", "site", "sites", "private", "inherited_distant", "double_hits_expected",
+                    "post", "post_maybe_backward"]
 
 
 # --------------------------------------------------------------------------- #
 # Input.
 # --------------------------------------------------------------------------- #
-LTRS: dict[str, tuple[str, str, int, int]] = {}     # element -> (first LTR, second LTR, their 1-based starts)
+LTRS: dict[str, tuple[str, str, int, int, int]] = {}   # element -> (first LTR, second LTR, their 1-based starts, record length)
+PLACED: dict[str, tuple[str, int, int, bool]] = {}     # element -> (chromosome, start, end (1-based, inclusive), record is the reverse strand)
+_LOCUS = re.compile(r"^(.+):(\d+)-(\d+)(?:#.*)?$")
 
 
 def _open(path):
@@ -768,7 +1065,7 @@ def read_coordinates(path) -> dict[str, tuple[int, int, int, int]]:
     return out
 
 
-def read_ltrs(path, coords) -> dict[str, tuple[str, str, int, int]]:
+def read_ltrs(path, coords) -> dict[str, tuple[str, str, int, int, int]]:
     """Stream the element FASTA and keep only the two LTRs of each element."""
     out = {}
 
@@ -780,7 +1077,7 @@ def read_ltrs(path, coords) -> dict[str, tuple[str, str, int, int]]:
             a, b, c, d = coords[name]
             if not (1 <= a <= b < c <= d <= len(seq)):
                 sys.exit(f"ltrvar: LTR coordinates of {name} do not fit its sequence ({len(seq)} bp)")
-            out[name] = (clean(seq[a - 1:b]), clean(seq[c - 1:d]), a, c)
+            out[name] = (clean(seq[a - 1:b]), clean(seq[c - 1:d]), a, c, len(seq))
 
     name, chunks = None, []
     with _open(path) as fh:
@@ -796,15 +1093,116 @@ def read_ltrs(path, coords) -> dict[str, tuple[str, str, int, int]]:
     return out
 
 
-def read_groups(path) -> list[list[str]]:
-    """A two-column table (representative, member) as lists of members."""
+def read_groups(path) -> dict[str, list[str]]:
+    """A two-column table (representative, member) as {representative: members}."""
     groups: dict[str, list[str]] = collections.defaultdict(list)
     with _open(path) as fh:
         for line in fh:
             f = line.rstrip("\n").split("\t")
             if len(f) >= 2:
                 groups[f[0]].append(f[1])
-    return [list(dict.fromkeys(g)) for g in groups.values()]
+    return {rep: list(dict.fromkeys(g)) for rep, g in groups.items()}
+
+
+def fasta_index(path) -> dict[str, tuple[int, int, int, int]]:
+    """{sequence: (length, offset of its first base, bases per line, bytes per line)},
+    from the .fai beside the FASTA or, without one, by reading the FASTA once."""
+    index = {}
+    if os.path.exists(path + ".fai"):
+        size = os.path.getsize(path)
+        with open(path + ".fai") as fh:
+            for line in fh:
+                f = line.rstrip("\n").split("\t")
+                try:
+                    length, offset, bases, width = (int(x) for x in f[1:5])
+                except ValueError:
+                    sys.exit(f"ltrvar: {path}.fai is not a FASTA index (name, length, offset, bases and bytes per line)")
+                if length and (bases < 1 or offset + (length - 1) // bases * width + (length - 1) % bases + 1 > size):
+                    sys.exit(f"ltrvar: {path}.fai does not fit {path} ({f[0]} would run past the end of the file); "
+                             "remove it or index the genome again with samtools faidx")
+                index[f[0]] = (length, offset, bases, width)
+        return index
+    name, short, pos = None, False, 0
+    with open(path, "rb") as fh:
+        for line in fh:
+            if line.startswith(b">"):
+                if not line[1:].split():
+                    sys.exit(f"ltrvar: a sequence without a name in {path}")
+                name, short = line[1:].split()[0].decode(), False
+                index[name] = [0, pos + len(line), 0, 0]
+            elif name is not None:
+                n, entry = len(line.rstrip(b"\r\n")), index[name]
+                if n and (short or entry[2] and n > entry[2]):
+                    sys.exit(f"ltrvar: {name} in {path} has a blank line or lines of different lengths; rewrap it "
+                             "(or index it with samtools faidx, which says where)")
+                if n and not entry[2]:
+                    entry[2], entry[3] = n, len(line)
+                short = short or n < entry[2] or len(line) != entry[3]
+                entry[0] += n
+            pos += len(line)
+    return {k: tuple(v) for k, v in index.items()}
+
+
+def fetch(fh, entry, start: int, end: int) -> str:
+    """Bases start..end (0-based, end not included) of an indexed sequence."""
+    length, offset, bases, width = entry
+    end = min(end, length)
+    if start >= end or not bases:
+        return ""
+    fh.seek(offset + start // bases * width + start % bases)
+    lines = end // bases - start // bases + 1
+    return fh.read(end - start + lines * (width - bases)).translate(None, b"\r\n")[:end - start].decode()
+
+
+def place(name: str, record, fh, index):
+    """Where a record sits in the genome: (chromosome, start, end, reverse), or None.
+
+    The record's name gives the interval (chrom:start-end, 1-based, inclusive).
+    Its two LTRs must be found as written at the two ends of that interval, on
+    one strand or the other. The strand is read from the sequence, not from an
+    annotation, and the part between the LTRs need not match."""
+    m = _LOCUS.match(name)
+    if m is None or m.group(1) not in index:
+        return None
+    chrom, start, end = m.group(1), int(m.group(2)), int(m.group(3))
+    if not 1 <= start <= end <= index[chrom][0]:
+        return None
+    first, second, a, c, length = record
+    span = clean(fetch(fh, index[chrom], start - 1, end))
+
+    def fits(g):
+        tail = len(g) - (length - c + 1)                # the second LTR, counted from the end
+        return tail >= 0 and g[a - 1:a - 1 + len(first)] == first and g[tail:tail + len(second)] == second
+
+    forward, reverse = fits(span), fits(revcomp(span))
+    return (chrom, start, end, reverse) if forward != reverse else None
+
+
+def write_bed(path, texts, index, parts: int = 64):
+    """Write BED lines sorted by chromosome (in the order of the genome) and
+    start. The lines are first dealt into `parts` stretches of the genome, so
+    that only one stretch is in memory at a time."""
+    rank, before, total = {}, {}, 0
+    for i, (name, entry) in enumerate(index.items()):
+        rank[name], before[name] = i, total
+        total += entry[0]
+    width = total // parts + 1
+
+    def key(line):
+        chrom, start, end, _ = line.split("\t", 3)
+        return rank[chrom], int(start), int(end)
+
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(path))) as tmp, open(path, "w") as out:
+        files = [open(os.path.join(tmp, str(i)), "w+") for i in range(parts)]
+        for text in texts:
+            for line in text.splitlines(keepends=True):
+                chrom, start, _ = line.split("\t", 2)
+                files[(before[chrom] + int(start)) // width].write(line)
+        out.write(BED_HEADER)
+        for fh in files:
+            fh.seek(0)
+            out.writelines(sorted(fh, key=key))
+            fh.close()
 
 
 def read_strands(path) -> dict[str, str]:
@@ -821,16 +1219,16 @@ def read_strands(path) -> dict[str, str]:
 def plan(tables: list[list[list[str]]], have: set[str]):
     """Give each copy the tightest group with at least MIN_UNIT copies.
 
-    Returns the tasks (group id, level, members, target copies) and the copies
-    left without a group."""
+    Returns the tasks (group id, level, members, target copies, first member
+    listed in the table) and the copies left without a group."""
     tasks, placed = [], set()
     for level, groups in enumerate(tables, start=1):
-        groups = [[m for m in g if m in have] for g in groups]
-        groups = sorted((g for g in groups if len(g) >= MIN_UNIT), key=lambda g: (-len(g), g[0]))
-        for rank, g in enumerate(groups, start=1):
+        groups = [([m for m in g if m in have], g[0]) for g in groups if g]
+        groups = sorted((x for x in groups if len(x[0]) >= MIN_UNIT), key=lambda x: (-len(x[0]), x[0][0]))
+        for rank, (g, first) in enumerate(groups, start=1):
             targets = frozenset(m for m in g if m not in placed)
             if targets:
-                tasks.append((f"L{level}.{rank}", level, g, targets))
+                tasks.append((f"L{level}.{rank}", level, g, targets, first))
                 placed |= targets
     return tasks, have - placed
 
@@ -848,29 +1246,51 @@ def main(argv=None) -> int:
     ap.add_argument("-o", "--out", required=True, metavar="DIR", help="output directory")
     ap.add_argument("-s", "--strand", metavar="TSV", help="optional: element and its strand (+/-), to put each "
                     "group on the coding strand so that 5p/3p mean the 5' and 3' LTR")
+    ap.add_argument("-g", "--genome", metavar="FASTA", help="optional: the genome the elements came from (not "
+                    "gzipped), to write the calls as variants.bed. Element names must be chrom:start-end (1-based, "
+                    "inclusive), with or without #label after it, as LTR_peel writes them")
     ap.add_argument("-t", "--threads", type=int, default=1, help="worker processes [1]")
     ap.add_argument("-v", "--verbose", action="store_true", help="report each group as it finishes")
     args = ap.parse_args(argv)
 
     t0 = time.time()
-    for path in [args.fasta, args.table, *args.clusters] + ([args.strand] if args.strand else []):
+    for path in [args.fasta, args.table, *args.clusters] + [p for p in (args.strand, args.genome) if p]:
         if not os.path.exists(path):
             sys.exit(f"ltrvar: no such file: {path}")
+    if args.genome and args.genome.endswith(".gz"):
+        sys.exit(f"ltrvar: {args.genome} is gzipped; -g needs a plain FASTA to read parts of it")
     coords = read_coordinates(args.table)
     LTRS.clear()
     LTRS.update(read_ltrs(args.fasta, coords))
     if not LTRS:
         sys.exit("ltrvar: none of the table's elements is in the FASTA")
+    PLACED.clear()
+    if args.genome:
+        index = fasta_index(args.genome)
+        with open(args.genome, "rb") as fh:
+            for name, record in LTRS.items():
+                where = place(name, record, fh, index)
+                if where is not None:
+                    PLACED[name] = where
+        if not PLACED:
+            sys.exit(f"ltrvar: no element could be placed on {args.genome}: element names must be chrom:start-end "
+                     "(1-based, inclusive; #label may follow) with chrom a sequence of the genome, and both LTRs "
+                     "must be in the genome there as written")
+        print(f"ltrvar: {len(PLACED)} of {len(LTRS)} elements placed on the genome", file=sys.stderr)
     strands = read_strands(args.strand) if args.strand else {}
-    tables = [read_groups(p) for p in args.clusters]
-    tasks, alone = plan(tables, set(LTRS))
+    families = [read_groups(p) for p in args.clusters]
+    representative = [{g[0]: rep for rep, g in table.items() if g} for table in families]   # by first member
+    tasks, alone = plan([list(table.values()) for table in families], set(LTRS))
     print(f"ltrvar: {len(LTRS)} elements with an LTR pair; {len(tasks)} comparison groups; "
           f"{len(alone)} elements without {MIN_UNIT - 1} relatives", file=sys.stderr)
-    tasks = [(uid, level, g, targets, {m: strands[m] for m in g if m in strands})
-             for uid, level, g, targets in tasks]
+    tasks = [(uid, level, g, targets, {m: strands[m] for m in g if m in strands}, representative[level - 1][key])
+             for uid, level, g, targets, key in tasks]
     tasks.sort(key=lambda t: -len(t[2]))
 
     os.makedirs(args.out, exist_ok=True)
+    bed = os.path.join(args.out, "variants.bed")
+    if args.genome and os.path.isdir(bed):
+        sys.exit(f"ltrvar: {bed} is a directory")
     results = {}
     done = 0
     if args.threads > 1 and len(tasks) > 1:
@@ -890,7 +1310,7 @@ def main(argv=None) -> int:
                 print(f"ltrvar: {res[0]} {res[1]} copies ({time.time() - t0:.0f} s)", file=sys.stderr)
 
     order = sorted(results, key=lambda u: tuple(int(x) for x in u[1:].split(".")))
-    n_var = collections.Counter()
+    totals = {size: {k: collections.Counter() for k in ("notes", "classes", "sites", "double")} for size in SIZE_CLASSES}
     with open(os.path.join(args.out, "variants.tsv"), "w") as fv, \
             open(os.path.join(args.out, "elements.tsv"), "w") as fe, \
             open(os.path.join(args.out, "groups.tsv"), "w") as fg, \
@@ -899,15 +1319,41 @@ def main(argv=None) -> int:
         fe.write("\t".join(ELEMENT_COLUMNS) + "\n")
         fg.write("\t".join(GROUP_COLUMNS) + "\n")
         for uid in order:
-            _, _, (gtext, etext, vtext), cons, timings = results[uid]
+            _, size, (gtext, etext, vtext, btext), cons, stats = results[uid]
             fg.write(gtext)
             fc.write(f">{uid}\n{cons}\n")
             fe.write(etext)
             fv.write(vtext)
-            n_var.update(timings)
+            for k, counts in stats.items():
+                totals[SIZE_CLASSES[size > SMALL_GROUP]][k].update(counts)
         for m in sorted(alone):
-            fe.write("\t".join([m, "."] + ["NA"] * (len(ELEMENT_COLUMNS) - 2)) + "\n")
-    summary = ", ".join(f"{n_var[k]} {k}" for k in ("inherited", "private", "post", "ambiguous"))
+            fe.write("\t".join([m, "."] + ["NA"] * (len(ELEMENT_COLUMNS) - 3) + ["."]) + "\n")
+    if args.genome:
+        write_bed(bed, (results[uid][2][3] for uid in order), index)
+    elif os.path.isfile(bed):
+        with open(bed, "rb") as fh:
+            ours = fh.readline() == BED_HEADER.encode()
+        if ours:                                        # of an earlier run with -g: it would not match the new tables
+            os.remove(bed)
+    timings = ("inherited", "private", "post", "ambiguous")
+    n_var = collections.Counter()
+    with open(os.path.join(args.out, "summary.tsv"), "w") as fh:
+        fh.write("\t".join(SUMMARY_COLUMNS) + "\n")
+        for size in SIZE_CLASSES:
+            notes = totals[size]["notes"]
+            for timing, note, kind in sorted(notes, key=lambda k: (timings.index(k[0]), k[1], k[2] != "snp", k[2])):
+                fh.write(f"{size}\t{timing}\t{note}\t{kind}\t{notes[(timing, note, kind)]}\n")
+                n_var[timing] += notes[(timing, note, kind)]
+    with open(os.path.join(args.out, "spectrum.tsv"), "w") as fh:
+        fh.write("\t".join(SPECTRUM_COLUMNS) + "\n")
+        for size in SIZE_CLASSES:
+            t = totals[size]
+            for change, site in CHANGES:
+                fh.write(f"{size}\t{change}\t{site}\t{round(t['sites'][site])}\t{t['classes'][('private', change, site)]}\t"
+                         f"{t['classes'][('inherited_distant', change, site)]}\t"
+                         f"{t['double'][(change, site)]:.3f}\t{t['classes'][('post', change, site)]}\t"
+                         f"{t['classes'][('post_maybe_backward', change, site)]}\n")
+    summary = ", ".join(f"{n_var[k]} {k}" for k in timings)
     print(f"ltrvar: {sum(n_var.values())} variants ({summary}) in {time.time() - t0:.0f} s -> {args.out}",
           file=sys.stderr)
     return 0

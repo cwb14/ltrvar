@@ -6,4 +6,5 @@ dependencies:
   - python>=3.10
   - numpy
   - parasail-python
+  - matplotlib-base
   - pytest
